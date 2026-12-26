@@ -1,0 +1,37 @@
+# Temporary evaluation environment. Do not use for real customer data.
+services:
+  - type: web
+    name: tomato-live-rg744
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeployTrigger: "off"
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-live-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-live-queue
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ENABLE_EVAL
+        value: "true"
+      - key: WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+  - type: keyvalue
+    name: tomato-live-queue
+    region: singapore
+    plan: free
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+databases:
+  - name: tomato-live-db
+    region: singapore
+    plan: free
+    postgresMajorVersion: "17"
+    ipAllowList: []
