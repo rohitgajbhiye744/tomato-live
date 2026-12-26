@@ -2,6 +2,39 @@
 
 A TypeScript backend for a single-city food delivery service. Express handles HTTP and SSE. A BullMQ worker in the same process handles dispatch. PostgreSQL owns orders, payments, offers and rider capacity. Redis holds the queue, nearby rider index, last known positions and live notifications.
 
+## Evaluation and feature status
+
+[Interactive API docs](https://tomato-live-rg744.onrender.com/docs/) · [Health](https://tomato-live-rg744.onrender.com/health) · [Architecture](ARCHITECTURE.md)
+
+Use the origin `https://tomato-live-rg744.onrender.com` when a client appends paths such as `/api/orders`. Anonymous GET / reports process health and links to the docs, OpenAPI and health endpoints. The free web service sleeps after inactivity. Allow a cold start and retry a failed read. Reuse the same idempotency key after an uncertain order POST. This deployment is for synthetic data only. Render Free Postgres is temporary. Verify availability before evaluation.
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| M1 | JWT role and ownership checks, Zod and JSON errors. Customer, restaurant and rider flows tested. Local tests cover admin reads, payment enforcement and cancellation using short-lived test JWTs. |
+| M2 | Locked transitions, cancellation rules and customer-scoped idempotency tested. |
+| M3 | GEO index with 60-second position expiry. Tested exclusion and re-entry on ping. |
+| M4 | BullMQ dispatch, capacity reservation and 30-second expiry. Tested reassignment and concurrent acceptance. |
+| M5 | Authorized SSE with status, latest position and distance-based ETA. Tested through delivery. |
+| M6 | Signed raw-body webhook, duplicate event handling and payment gate tested. |
+| M7 | A local Naive Bayes model selects validated tracking or delay tools. Both use authorized records. No external LLM. |
+| G1 | HTTP race tests in tests/api.mjs and capacity checks in tests/simulate.mjs. |
+| G2 | Simulator defaults to 200 orders and 100 moving riders. A local 300-order run completed in 46.5 seconds. Public load performance is unverified. |
+| Bonus | Tested per-actor support rate limit. No route batching or surge-aware allocation. Two capacity slots allow independent jobs. |
+
+### Support tools and rate limit
+
+Send a Bearer token and exactly two JSON fields to `POST /api/support/ask`, for example `{"order_id":"<order UUID>","question":"why is it late?"}`. A location question selects `get_tracking`. A delay question selects `diagnose_delay`. Responses include the executed `tool_calls` with the requested order ID, status, intent, answer, delay_reason, location and eta_seconds. Tool arguments come from validated input. Requests cannot supply a tool or role. Both tools check access before reading positions. For unassigned READY orders the delay tool also checks real offer deadlines and distinguishes awaiting_offer_response and offer_timeout. A stage is evidence of progress, not proof of fault.
+
+The first valid support request starts a 60-second Redis window for that JWT subject. Further support calls above 120 return 429 with Retry-After and error code rate_limited. The quota does not apply to other routes. It is shared across processes and resets if Redis loses its data. Local tests exercise the boundary and isolation. Do not load-test the hosted demo.
+
+### AI usage log
+
+- **December 26, 2026 — implementation.** Rohit supplied the assignment and requested the build. OpenAI ChatGPT and Codex designed and wrote the backend, SQL schema, queue logic, classifier, API tests, simulator, configuration and documentation. The AI agent ran local integration and race tests with PostgreSQL and Redis. Local Docker Compose startup was not verified.
+- **Publication and deployment.** Rohit authorized publication, signed in and requested deployment. The AI agent published the files, compared the public source to the local tree, wrote the Render blueprint and tested public endpoints. The original ten-second streaming test timed out remotely. A longer probe observed movement and delivery. The adjusted remote test also refreshed rider positions and tolerated intervening SSE snapshots.
+- **Readiness review.** Codex audited Git history, exercised one public order and drafted these feature notes and ARCHITECTURE.md. There is no evidence of separate GitHub Copilot use in this workflow. This log covers the observed work. It makes no claim of independent human authorship or line-by-line human review.
+
+- **Follow-up changes.** Codex added the anonymous landing response, tool selection and validation, offer diagnostics, support quota, local admin checks and stream test improvements. Codex also revised the documentation and verified the changes using HTTP requests.
+
 ## Run locally
 
 Use Docker Compose v2, plus Node 24 and npm on the host for the test clients. From this directory, create a private local configuration once.
@@ -125,10 +158,9 @@ API errors have the form `{"error":{"code":"payment_required"}}`. Expect 400 for
 3. **Try to overbook.** Redis GEO returns nearby riders sorted by distance within RADIUS_KM (default 5). The database filters full riders. The decisive step is a conditional UPDATE of busy where busy < capacity. Concurrent updates serialize on the rider row and PostgreSQL rechecks the condition. Reservation and pending offer commit together. Acceptance consumes that same slot. Cancellation, expiry and delivery close the active offer and decrement busy in one transaction. A database check enforces the counter bounds.
 4. **Accept late.** Both acceptance and expiry lock the order. Acceptance checks the exact offer, rider, pending state and PostgreSQL wall clock after acquiring the lock. Even if the scanner stalls, a late POST returns 409. Expiry commits the release before reserving another rider, avoiding two rider locks at once. Untried riders come first, then least recently tried. The timed-out rider cools down for 30 seconds. If nobody qualifies, retry after two seconds. An already accepted rider going offline requires ops intervention to avoid reassigning food already in transit.
 5. **Scale writes.** At one ping every five seconds, 100 riders produce 20 pings/s. A Redis transaction updates GEO, writes a 60-second position and publishes a rider ID. No SQL write per ping. GEO members persist, so the worker checks live position keys before reserving. Tracking uses one Redis subscription per process, local listeners and five-second refreshes to recover missed notifications. For larger fleets, partition the index geographically, prune dormant members and measure SQL reads per subscriber. The current search reads all nearby candidates.
-6. **Inspect support.** In src/intent.ts a small local Naive Bayes classifier chooses location or delay wording. In src/tracking.ts the support handler calls lookup (authorized SQL order), locate (fresh Redis point and ETA) and classify (operations stage). The same endpoint accepts `{"order_id":"<uuid>","question":"where is my order?"}` or “why is it late?”. Output includes status, answer, intent and delay_reason such as awaiting_payment, preparing, awaiting_rider or rider_offline. These are observed stages. There is no promised time or evidence of traffic, so support cannot confirm lateness or blame a cause. The classifier has a tiny English training set and no external LLM.
+6. **Inspect support.** In src/intent.ts a small local Naive Bayes classifier selects a tracking or delay tool. In src/tracking.ts the support handler calls lookup (authorized SQL order), locate (fresh Redis point and ETA) and classify (operations stage). The same endpoint accepts `{"order_id":"<uuid>","question":"where is my order?"}` or “why is it late?”. Output includes status, answer, intent and delay_reason such as awaiting_payment, preparing, awaiting_rider or rider_offline. These are observed stages. There is no promised time or evidence of traffic, so support cannot confirm lateness or blame a cause. The classifier has a tiny English training set and no external LLM.
 
-## Before publishing
+## Operating the evaluation service
 
 - Keep the evaluation instance isolated. Set ENABLE_EVAL=true and WEBHOOK_SECRET=whsec_aiopen_r2_test there only. The example is local evaluation configuration. Outside evaluation disable the hook, replace test credentials, use a private JWT secret of at least 32 characters and connect a trusted issuer.
 - Configure durable PostgreSQL, Redis with noeviction, TLS, proxy buffering off for SSE, request limits and monitoring for queue lag, unassigned READY age and stale riders. Run migrations once before scaling replicas. Test recovery under process failure and realistic peak traffic.
-- The archive contains source only. If unpacking it, initialize Git locally and commit the reviewed files. After the brief unlocks and Rohit approves publication, create a new empty public GitHub repository named tomato-live, add its URL as origin and push main. Verify the public creation timestamp, docs URL and test hooks against the evaluation deployment. Do not publish .env.
