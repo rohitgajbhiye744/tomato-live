@@ -120,15 +120,68 @@ function classify(o: any, location: Point | null) {
       return "closed";
   }
 }
+const questionSchema = z.strictObject({
+  order_id: uuid,
+  question: z.string().trim().min(1).max(500),
+});
+const callSchema = z.strictObject({
+  name: z.enum(["get_tracking", "diagnose_delay"]),
+  arguments: z.strictObject({ order_id: uuid }),
+});
+
+// The classifier selects a read-only capability. Neither user identity nor
+// SQL is accepted from the model. Reuse the tracking authorization check.
+async function executeTool(raw: unknown, user: User, requestedId: string) {
+  const call = callSchema.parse(raw);
+  check(call.arguments.order_id === requestedId, 403, "forbidden");
+  const order = await lookup(call.arguments.order_id, user);
+  const live = await locate(order);
+  let reason = classify(order, live.location);
+  let evidence = "";
+  if (call.name === "diagnose_delay" && reason === "awaiting_rider") {
+    const {
+      rows: [offers],
+    } = await db.query(
+      `SELECT count(*) FILTER(WHERE state='expired' OR
+      (state='pending' AND expires_at<=clock_timestamp()))::int AS expired,
+      bool_or(state='pending' AND expires_at>clock_timestamp()) AS pending
+     FROM offers WHERE order_id=$1`,
+      [order.id],
+    );
+    if (offers.pending) reason = "awaiting_offer_response";
+    else if (offers.expired > 0) reason = "offer_timeout";
+    evidence = ` Expired offers: ${offers.expired}.`;
+  }
+  return { call, order, live, reason, evidence };
+}
+
+// Atomic fixed window scoped to support only. Other endpoints have no quota.
+async function limitSupport(user: User, res: Response) {
+  const [count, ttl] = (await redis.eval(
+    `local n=redis.call('INCR',KEYS[1])
+   if n==1 then redis.call('EXPIRE',KEYS[1],60) end
+   return {n,redis.call('TTL',KEYS[1])}`,
+    1,
+    "support-rate:" + user.sub,
+  )) as [number, number];
+  if (count > 120) res.set("Retry-After", String(Math.max(ttl, 1)));
+  check(count <= 120, 429, "rate_limited");
+}
+
 export async function ask(req: Request, res: Response) {
-  const b = z
-    .object({ order_id: uuid, question: z.string().trim().min(1).max(500) })
-    .parse(req.body);
-  const o = await lookup(b.order_id, res.locals.user);
-  const live = await locate(o);
-  const reason = classify(o, live.location);
-  const kind = intent(b.question);
-  const late = kind === "delay";
+  const input = questionSchema.parse(req.body);
+  const user: User = res.locals.user;
+  await limitSupport(user, res);
+  const kind = intent(input.question);
+  const plan = {
+    name: kind === "delay" ? "diagnose_delay" : "get_tracking",
+    arguments: { order_id: input.order_id },
+  };
+  const { call, order, live, reason, evidence } = await executeTool(
+    plan,
+    user,
+    input.order_id,
+  );
   const eta =
     live.eta_seconds === null
       ? ""
@@ -136,17 +189,18 @@ export async function ask(req: Request, res: Response) {
   const position = live.location
     ? ` Last rider position: ${live.location.lat}, ${live.location.lng}.`
     : "";
+  const caveat =
+    kind === "delay"
+      ? " No promised delivery time is recorded, so lateness cannot be confirmed."
+      : "";
   res.json({
-    order_id: o.id,
-    status: o.status,
+    order_id: order.id,
+    status: order.status,
     delay_reason: reason,
     ...live,
-    answer:
-      `Order is ${o.status} (${reason.replaceAll("_", " ")}).${position}${eta}` +
-      (late
-        ? " No promised delivery time is recorded, so lateness cannot be confirmed."
-        : ""),
+    answer: `Order is ${order.status} (${reason.replaceAll("_", " ")}).${position}${eta}${evidence}${caveat}`,
     intent: kind,
     mode: "local-naive-bayes",
+    tool_calls: [call],
   });
 }

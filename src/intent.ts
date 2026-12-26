@@ -1,4 +1,4 @@
-// Tiny local multinomial Naive Bayes model. Only chooses an explanation,
+// Tiny local multinomial Naive Bayes model. Selects a read-only tool,
 // never a status, location, ETA or cause.
 const examples = {
   delay: [

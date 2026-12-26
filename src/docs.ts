@@ -137,9 +137,24 @@ route(
 );
 route(
   "support/ask",
-  "Ask about an order you can read",
+  "Read tracking or diagnose delay. 120 calls per actor per 60 seconds, then 429 with Retry-After.",
   obj({ question: str, order_id: id }),
-  obj({ answer: str, status: str, delay_reason: str }),
+  obj({
+    order_id: id,
+    answer: str,
+    status: str,
+    delay_reason: str,
+    intent: str,
+    mode: str,
+    tool_calls: list(
+      obj({
+        name: { type: "string", enum: ["get_tracking", "diagnose_delay"] },
+        arguments: obj({ order_id: id }),
+      }),
+    ),
+    eta_seconds: { type: "integer", nullable: true },
+    location: { ...point, nullable: true },
+  }),
 );
 export const spec = {
   openapi: "3.0.3",

@@ -25,6 +25,15 @@ app.set("json replacer", (key: string, value: unknown) =>
 );
 app.use("/docs", swagger.serve, swagger.setup(spec));
 app.get("/openapi.json", (_, res) => res.json(spec));
+app.get("/", (_, res) =>
+  res.json({
+    service: "Tomato Live",
+    ok: true,
+    health: "/health",
+    docs: "/docs/",
+    openapi: "/openapi.json",
+  }),
+);
 app.get("/health", (_, res) => res.json({ ok: true }));
 app.post(
   "/api/payments/webhook",
